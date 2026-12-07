@@ -66,10 +66,7 @@ export default function ResearchWorkspace() {
   }, [sessionId]);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      fetchAll();
-    }, 0);
-    return () => clearTimeout(timer);
+    fetchAll();
   }, [fetchAll]);
 
   // Real-time SSE connection with automatic EventSource reconnection
@@ -93,13 +90,13 @@ export default function ResearchWorkspace() {
         setSession((prev) =>
           prev
             ? {
-                ...prev,
-                status: data.event_type === 'session_completed' ? 'completed' : data.event_type === 'session_failed' ? 'failed' : 'running',
-                current_agent: data.agent_name || prev.current_agent,
-                progress: data.progress ?? prev.progress,
-                iteration_count: data.iteration ?? prev.iteration_count,
-                error_message: data.error_message || prev.error_message,
-              }
+              ...prev,
+              status: data.event_type === 'session_completed' ? 'completed' : data.event_type === 'session_failed' ? 'failed' : 'running',
+              current_agent: data.agent_name || prev.current_agent,
+              progress: data.progress ?? prev.progress,
+              iteration_count: data.iteration ?? prev.iteration_count,
+              error_message: data.error_message || prev.error_message,
+            }
             : prev
         );
 
@@ -229,11 +226,10 @@ export default function ResearchWorkspace() {
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id)}
-            className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-              activeTab === tab.id
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-900 text-slate-400 hover:text-white'
-            }`}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${activeTab === tab.id
+              ? 'bg-indigo-600 text-white'
+              : 'bg-slate-900 text-slate-400 hover:text-white'
+              }`}
           >
             {tab.label}
           </button>

@@ -32,29 +32,25 @@ export default function Dashboard() {
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(true);
 
+  const loadData = async () => {
+    try {
+      const [sessData, repData] = await Promise.all([
+        researchApi.listSessions(25),
+        reportsApi.listReports(25),
+      ]);
+      setSessions(Array.isArray(sessData) ? sessData : []);
+      setReports(Array.isArray(repData) ? repData : []);
+    } catch {
+      // Backend might be starting up or Supabase not configured yet
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    let active = true;
-    const fetchInitial = async () => {
-      try {
-        const [sessData, repData] = await Promise.all([
-          researchApi.listSessions(25),
-          reportsApi.listReports(25),
-        ]);
-        if (!active) return;
-        setSessions(Array.isArray(sessData) ? sessData : []);
-        setReports(Array.isArray(repData) ? repData : []);
-      } catch {
-        // Backend might be starting up or Supabase not configured yet
-      } finally {
-        if (active) setLoading(false);
-      }
-    };
-    fetchInitial();
-    const timer = setInterval(fetchInitial, 10000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
+    loadData();
+    const timer = setInterval(loadData, 10000);
+    return () => clearInterval(timer);
   }, []);
 
   const handleStart = async (e) => {
@@ -230,9 +226,8 @@ export default function Dashboard() {
                 </div>
                 <div className="flex items-center gap-2.5 shrink-0">
                   <span
-                    className={`rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${
-                      STATUS_STYLE[s.status] || STATUS_STYLE.pending
-                    }`}
+                    className={`rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${STATUS_STYLE[s.status] || STATUS_STYLE.pending
+                      }`}
                   >
                     {s.status}
                   </span>

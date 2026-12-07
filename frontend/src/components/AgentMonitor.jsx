@@ -51,11 +51,10 @@ export default function AgentMonitor({ agentExecutions = [], liveAgentState = {}
         return (
           <div
             key={agent.key}
-            className={`rounded-xl border p-3.5 transition-all ${
-              status === 'running'
-                ? 'bg-indigo-950/30 border-indigo-500/50 shadow-lg shadow-indigo-950/20'
-                : 'bg-slate-900 border-slate-800'
-            }`}
+            className={`rounded-xl border p-3.5 transition-all ${status === 'running'
+              ? 'bg-indigo-950/30 border-indigo-500/50 shadow-lg shadow-indigo-950/20'
+              : 'bg-slate-900 border-slate-800'
+              }`}
           >
             <div className="flex items-center justify-between gap-2 mb-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -63,9 +62,8 @@ export default function AgentMonitor({ agentExecutions = [], liveAgentState = {}
                 <span className="text-sm font-semibold text-white truncate">{agent.label}</span>
               </div>
               <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${
-                  STATUS_BADGE[status] || STATUS_BADGE.idle
-                }`}
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${STATUS_BADGE[status] || STATUS_BADGE.idle
+                  }`}
               >
                 {status === 'running' && <Loader2 className="h-3 w-3 animate-spin" />}
                 {status === 'completed' && <CheckCircle2 className="h-3 w-3" />}
