@@ -5,7 +5,6 @@ import {
   History,
   LayoutDashboard,
   Plus,
-  Settings,
   Bookmark,
   Menu,
   X,
@@ -17,7 +16,6 @@ const navItems = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/history', label: 'Research History', icon: History },
   { to: '/saved', label: 'Saved Reports', icon: Bookmark },
-  { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
 export default function Layout({ children }) {
@@ -131,37 +129,43 @@ export default function Layout({ children }) {
     </div>
   );
 
+  const isLanding = location.pathname === '/';
+
   return (
     <div className="min-h-screen bg-[#0b0f17] text-[#eef2f8] flex">
       {/* Desktop sidebar */}
-      <aside className="hidden lg:flex lg:w-[272px] lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#182235] bg-[#0f1522]/95 backdrop-blur-sm z-30">
-        <SidebarContent />
-      </aside>
+      {!isLanding && (
+        <aside className="hidden lg:flex lg:w-[272px] lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#182235] bg-[#0f1522]/95 backdrop-blur-sm z-30">
+          <SidebarContent />
+        </aside>
+      )}
 
       {/* Mobile header */}
-      <div className="lg:hidden fixed top-0 left-0 right-0 z-40 h-14 border-b border-[#182235] bg-[#0f1522]/95 backdrop-blur-md flex items-center justify-between px-4">
-        <button
-          onClick={() => navigate('/')}
-          className="flex items-center gap-2.5"
-          aria-label="Go to home"
-        >
-          <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-[#6d8cff] to-[#8b7cff] flex items-center justify-center text-white">
-            <Bot className="h-4 w-4" />
-          </div>
-          <span className="font-semibold text-sm text-[#f3f6fb] tracking-tight">Astra Research</span>
-        </button>
-        <button
-          onClick={() => setMobileOpen((v) => !v)}
-          className="inline-flex items-center justify-center h-9 w-9 rounded-lg text-[#9aa7bc] hover:text-white hover:bg-[#182235] transition-colors"
-          aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
-          aria-expanded={mobileOpen}
-        >
-          {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-        </button>
-      </div>
+      {!isLanding && (
+        <div className="lg:hidden fixed top-0 left-0 right-0 z-40 h-14 border-b border-[#182235] bg-[#0f1522]/95 backdrop-blur-md flex items-center justify-between px-4">
+          <button
+            onClick={() => navigate('/')}
+            className="flex items-center gap-2.5"
+            aria-label="Go to home"
+          >
+            <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-[#6d8cff] to-[#8b7cff] flex items-center justify-center text-white">
+              <Bot className="h-4 w-4" />
+            </div>
+            <span className="font-semibold text-sm text-[#f3f6fb] tracking-tight">Astra Research</span>
+          </button>
+          <button
+            onClick={() => setMobileOpen((v) => !v)}
+            className="inline-flex items-center justify-center h-9 w-9 rounded-lg text-[#9aa7bc] hover:text-white hover:bg-[#182235] transition-colors"
+            aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
+            aria-expanded={mobileOpen}
+          >
+            {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+        </div>
+      )}
 
       {/* Mobile drawer */}
-      {mobileOpen && (
+      {!isLanding && mobileOpen && (
         <div className="lg:hidden fixed inset-0 z-50">
           <div className="absolute inset-0 bg-[#05080f]/60 backdrop-blur-[2px]" onClick={() => setMobileOpen(false)} />
           <aside className="absolute left-0 top-0 bottom-0 w-[min(300px,85vw)] bg-[#0f1522] border-r border-[#182235] shadow-2xl animate-fade-slide-in">
@@ -180,9 +184,9 @@ export default function Layout({ children }) {
       )}
 
       {/* Main */}
-      <div className="flex-1 lg:pl-[272px] min-w-0">
-        <main className="min-h-screen pt-14 lg:pt-0">
-          <div className="max-w-[1480px] mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8">
+      <div className={`flex-1 min-w-0 ${!isLanding ? 'lg:pl-[272px]' : ''}`}>
+        <main className={`min-h-screen ${!isLanding ? 'pt-14 lg:pt-0' : ''}`}>
+          <div className={isLanding ? '' : 'max-w-[1480px] mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8'}>
             <div key={location.pathname} className="animate-fade-slide-in">
               {children}
             </div>

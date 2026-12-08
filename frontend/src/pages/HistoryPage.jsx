@@ -1,4 +1,4 @@
-﻿import { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Calendar, Clock, FileText, Search, Trash2, ArrowUpRight, AlertCircle, Filter } from 'lucide-react';
 import { reportsApi, researchApi } from '../api/client';

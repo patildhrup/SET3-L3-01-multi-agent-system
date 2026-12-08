@@ -1,4 +1,4 @@
-﻿import {
+import {
   CheckCircle2,
   Clock,
   Cpu,
@@ -177,4 +177,3 @@ export default function AgentWorkflow({ agentExecutions = [], liveAgentState = {
     </div>
   );
 }
-

@@ -1,4 +1,4 @@
-﻿import { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Bookmark, Calendar, ExternalLink, FileText, Search, Trash2, ArrowUpRight } from 'lucide-react';
 import EmptyState from '../components/common/EmptyState';
