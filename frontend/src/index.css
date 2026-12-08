@@ -1,12 +1,140 @@
+﻿@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 
-* {
+:root {
+  --bg: #0b0f17;
+  --bg-elevated: #121826;
+  --bg-elevated-2: #161d2e;
+  --bg-muted: #0f1522;
+  --border: #1f2a3d;
+  --border-subtle: #182235;
+  --text: #eef2f8;
+  --text-muted: #9aa7bc;
+  --text-faint: #6b7a91;
+  --accent: #6d8cff;
+  --accent-2: #8b7cff;
+  --accent-soft: rgba(109, 140, 255, 0.12);
+  --success: #34d399;
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --radius: 14px;
+  --shadow: 0 1px 2px rgba(0,0,0,0.2), 0 12px 32px rgba(0,0,0,0.25);
+}
+
+*,
+*::before,
+*::after {
   box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  font-family: Arial, sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button {
+  font: inherit;
+}
+
+img, svg {
+  display: block;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #24324a;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #344764;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+/* Utility */
+.glass-panel {
+  background: linear-gradient(180deg, rgba(22, 29, 46, 0.92) 0%, rgba(18, 24, 38, 0.92) 100%);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+
+.text-gradient {
+  background: linear-gradient(135deg, #f3f6fb 0%, #a9b9ff 50%, #c4b5fd 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+@keyframes fadeSlideIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pulseSoft {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+@keyframes shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+.animate-fade-slide-in {
+  animation: fadeSlideIn 0.35s ease-out both;
+}
+.animate-fade-in {
+  animation: fadeIn 0.25s ease-out both;
+}
+.skeleton {
+  background: linear-gradient(90deg, #182235 25%, #1f2b42 37%, #182235 63%);
+  background-size: 800px 100%;
+  animation: shimmer 1.4s infinite linear;
+  border-radius: 8px;
+}
+
+/* Focus visible */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: none;
+  border-color: #6d8cff !important;
+  box-shadow: 0 0 0 3px rgba(109, 140, 255, 0.15);
+}
+
+/* Recharts tooltip override */
+.recharts-default-tooltip {
+  border-radius: 10px !important;
 }

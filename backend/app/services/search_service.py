@@ -1,4 +1,8 @@
-"""Tavily Search API service with retry, exponential backoff, deduplication, and ranking."""
+﻿"""Tavily Search service with retry/backoff and optional langchain-tavily integration.
+
+Prefers langchain-tavily (TavilySearch / TavilyClient) when installed; falls back to direct HTTP API.
+Returns normalized, deduped, ranked SourceItem objects.
+"""
 
 import asyncio
 from typing import Any, Optional
@@ -18,7 +22,7 @@ TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 
 def normalize_url(url: str) -> str:
     """Normalize URL for deduplication."""
-    cleaned = url.strip()
+    cleaned = (url or "").strip()
     parsed = urlparse(cleaned)
     path = parsed.path.rstrip("/")
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
@@ -44,143 +48,247 @@ def estimate_credibility(domain: str) -> float:
         "science.org",
         "ieee.org",
         "acm.org",
+        "nih.gov",
+        "who.int",
         "reuters.com",
-        "bloomberg.com",
-        "ft.com",
+        "bbc.com",
+        "nytimes.com",
         "wsj.com",
-        "github.com",
+        "ft.com",
+        "bloomberg.com",
+        "techcrunch.com",
+        "theverge.com",
+        "forbes.com",
+        "mckinsey.com",
+        "gartner.com",
         "docs.python.org",
         "developer.mozilla.org",
+        "learn.microsoft.com",
     )
-    if any(domain == r or domain.endswith(f".{r}") for r in reputable):
-        return 0.90
-    return 0.65
+    if any(domain == d or domain.endswith("." + d) for d in reputable):
+        return 0.85
+    if domain.endswith(".com") or domain.endswith(".io") or domain.endswith(".ai"):
+        return 0.6
+    return 0.55
 
 
 class SearchService:
-    """Async Tavily Search client with resilience and source normalization."""
+    """Tavily search wrapper with production safeguards."""
 
-    def __init__(self, settings: Optional[Settings] = None, http_client: Optional[httpx.AsyncClient] = None):
+    def __init__(self, settings: Optional[Settings] = None, client: Optional[httpx.AsyncClient] = None):
         self.settings = settings or get_settings()
-        self._http_client = http_client
+        self._client = client
+        self._tavily_client = None
+        self._tavily_tool = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.settings.TAVILY_TIMEOUT_SECONDS)
+        return self._client
+
+    def _get_langchain_tavily(self):
+        """Lazy init for langchain-tavily client/tool if available."""
+        if self._tavily_client is not None or self._tavily_tool is not None:
+            return self._tavily_client, self._tavily_tool
+        if not self.settings.TAVILY_API_KEY:
+            return None, None
+        try:
+            # Newer package name/API
+            from langchain_tavily import TavilySearch  # type: ignore
+
+            self._tavily_tool = TavilySearch(
+                max_results=self.settings.TAVILY_MAX_RESULTS,
+                api_key=self.settings.TAVILY_API_KEY,
+                include_raw_content=True,
+            )
+            return None, self._tavily_tool
+        except Exception:
+            pass
+        try:
+            from tavily import TavilyClient  # type: ignore
+
+            self._tavily_client = TavilyClient(api_key=self.settings.TAVILY_API_KEY)
+            return self._tavily_client, None
+        except Exception:
+            return None, None
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     async def search(
         self,
         query: str,
         *,
         max_results: Optional[int] = None,
-        search_depth: str = "advanced",
+        include_raw_content: bool = True,
         session_id: Optional[str] = None,
     ) -> list[SourceItem]:
-        """Execute a Tavily search query and return ranked, deduplicated SourceItems."""
+        """Search the web via Tavily and return deduped, ranked SourceItem results."""
         if not self.settings.TAVILY_API_KEY:
             raise SearchServiceError("TAVILY_API_KEY is not configured in environment.")
 
         limit = max_results or self.settings.TAVILY_MAX_RESULTS
         payload = {
-            "api_key": self.settings.TAVILY_API_KEY,
             "query": query,
-            "search_depth": search_depth,
             "max_results": limit,
-            "include_raw_content": True,
+            "search_depth": "advanced",
             "include_answer": False,
+            "include_raw_content": include_raw_content,
+            "include_images": False,
         }
 
-        retries = self.settings.TAVILY_MAX_RETRIES
-        timeout = self.settings.TAVILY_TIMEOUT_SECONDS
         last_error: Optional[Exception] = None
-
-        for attempt in range(retries + 1):
+        data: dict[str, Any] | None = None
+        for attempt in range(self.settings.TAVILY_MAX_RETRIES + 1):
             try:
-                data = await self._post_search(payload, timeout)
-                results = data.get("results", []) or []
-                sources = self._normalize_and_rank(results, session_id=session_id)
+                lc_client, lc_tool = self._get_langchain_tavily()
+                if lc_tool is not None:
+                    # langchain-tavily tool interface
+                    result = await asyncio.to_thread(lc_tool.invoke, {"query": query, "max_results": limit})
+                    if isinstance(result, dict):
+                        data = result
+                    elif isinstance(result, list):
+                        data = {"results": result}
+                    elif isinstance(result, str):
+                        # Some tool versions return JSON string
+                        import json
+
+                        try:
+                            parsed = json.loads(result)
+                            data = parsed if isinstance(parsed, dict) else {"results": []}
+                        except Exception:
+                            data = {"results": []}
+                    else:
+                        data = {"results": []}
+                elif lc_client is not None:
+                    data = await asyncio.to_thread(lc_client.search, query=query, max_results=limit, search_depth="advanced", include_raw_content=include_raw_content)
+                else:
+                    client = await self._get_client()
+                    response = await client.post(
+                        TAVILY_SEARCH_URL,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {self.settings.TAVILY_API_KEY}",
+                        },
+                        json=payload,
+                    )
+
+                    if response.status_code == 429:
+                        retry_after = float(response.headers.get("Retry-After", "0") or 0)
+                        raise SearchRateLimitError(
+                            f"Tavily rate limit hit (429). retry_after={retry_after}s",
+                            retry_after_seconds=retry_after,
+                        )
+
+                    if response.status_code >= 500:
+                        raise SearchServiceError(
+                            f"Tavily server error {response.status_code}: {response.text[:200]}",
+                            retryable=True,
+                        )
+
+                    if response.status_code >= 400:
+                        raise SearchServiceError(
+                            f"Tavily request failed {response.status_code}: {response.text[:300]}",
+                            retryable=False,
+                        )
+
+                    data = response.json()
+
+                raw_results = (data or {}).get("results") or []
+                parsed = self._parse_results(raw_results)
                 logger.info(
-                    "Tavily search succeeded",
+                    "Tavily search returned %s unique results",
+                    len(parsed),
                     extra={"session_id": session_id, "agent_name": "researcher"},
                 )
-                return sources
+                return parsed
+
             except SearchRateLimitError as exc:
                 last_error = exc
-            except SearchServiceError as exc:
+                delay = exc.retry_after_seconds or min(2.0 ** attempt, 16.0)
+                logger.warning(
+                    "Tavily rate-limited (attempt %s/%s), sleeping %.1fs",
+                    attempt + 1,
+                    self.settings.TAVILY_MAX_RETRIES + 1,
+                    delay,
+                    extra={"session_id": session_id, "agent_name": "researcher"},
+                )
+                if attempt < self.settings.TAVILY_MAX_RETRIES:
+                    await asyncio.sleep(delay)
+            except (httpx.TimeoutException, httpx.NetworkError, SearchServiceError) as exc:
+                retryable = not isinstance(exc, SearchServiceError) or exc.retryable
                 last_error = exc
-                if not exc.retryable:
-                    raise
-            except httpx.TimeoutException as exc:
-                last_error = SearchServiceError(f"Tavily search timed out after {timeout}s", retryable=True)
-                logger.warning("Tavily timeout on attempt %s/%s: %s", attempt + 1, retries + 1, exc)
-            except httpx.HTTPError as exc:
-                last_error = SearchServiceError(f"Tavily HTTP error: {exc}", retryable=True)
-                logger.warning("Tavily HTTP error on attempt %s/%s: %s", attempt + 1, retries + 1, exc)
+                logger.warning(
+                    "Tavily search error (attempt %s/%s): %s",
+                    attempt + 1,
+                    self.settings.TAVILY_MAX_RETRIES + 1,
+                    exc,
+                    extra={"session_id": session_id, "agent_name": "researcher"},
+                )
+                if retryable and attempt < self.settings.TAVILY_MAX_RETRIES:
+                    await asyncio.sleep(min(2.0 ** attempt, 16.0))
+                elif not retryable:
+                    break
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Unexpected Tavily search error (attempt %s/%s): %s",
+                    attempt + 1,
+                    self.settings.TAVILY_MAX_RETRIES + 1,
+                    exc,
+                    extra={"session_id": session_id, "agent_name": "researcher"},
+                )
+                if attempt < self.settings.TAVILY_MAX_RETRIES:
+                    await asyncio.sleep(min(2.0 ** attempt, 16.0))
 
-            if attempt < retries:
-                await asyncio.sleep(min(2.0 ** attempt, 12.0))
+        raise SearchServiceError(f"Tavily search failed after retries: {last_error}")
 
-        assert last_error is not None
-        raise last_error
-
-    async def _post_search(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-        if self._http_client is not None:
-            response = await self._http_client.post(TAVILY_SEARCH_URL, json=payload, timeout=timeout)
-        else:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.post(TAVILY_SEARCH_URL, json=payload)
-
-        if response.status_code == 429:
-            raise SearchRateLimitError("Tavily API rate limit exceeded (HTTP 429).")
-        if response.status_code in (401, 403):
-            raise SearchServiceError(
-                f"Tavily authentication failed (HTTP {response.status_code}). Check TAVILY_API_KEY.",
-                retryable=False,
-            )
-        if response.status_code >= 500:
-            raise SearchServiceError(f"Tavily server error (HTTP {response.status_code}).", retryable=True)
-        if response.status_code >= 400:
-            raise SearchServiceError(
-                f"Tavily client error (HTTP {response.status_code}): {response.text}",
-                retryable=False,
-            )
-
-        return response.json()
-
-    @staticmethod
-    def _normalize_and_rank(results: list[dict[str, Any]], session_id: Optional[str] = None) -> list[SourceItem]:
-        seen: set[str] = set()
+    def _parse_results(self, raw_results: list[dict[str, Any]]) -> list[SourceItem]:
+        """Normalize, dedupe, score, and rank raw Tavily results."""
+        seen_urls: set[str] = set()
         items: list[SourceItem] = []
 
-        for raw in results:
-            url = (raw.get("url") or "").strip()
+        for rank, result in enumerate(raw_results):
+            url = str(result.get("url") or "").strip()
             if not url:
                 continue
-            norm = normalize_url(url)
-            if norm in seen:
+            normalized = normalize_url(url)
+            if normalized in seen_urls:
                 continue
-            seen.add(norm)
+            seen_urls.add(normalized)
 
             domain = extract_domain(url)
-            title = (raw.get("title") or domain or url).strip()
-            snippet = (raw.get("content") or "").strip()
-            raw_content = (raw.get("raw_content") or snippet).strip()
-            score = float(raw.get("score") or 0.5)
-            score = max(0.0, min(1.0, score))
+            credibility = estimate_credibility(domain)
+            # Tavily may return 'score' (0-1) or not; fall back to rank heuristic
+            raw_score = result.get("score")
+            try:
+                relevance = float(raw_score) if raw_score is not None else max(0.35, 1.0 - (rank * 0.08))
+            except (TypeError, ValueError):
+                relevance = max(0.35, 1.0 - (rank * 0.08))
+            relevance = max(0.0, min(1.0, relevance))
+
+            content = str(result.get("raw_content") or result.get("content") or "").strip()
+            snippet = str(result.get("content") or result.get("snippet") or "").strip()
 
             items.append(
                 SourceItem(
-                    session_id=session_id,
-                    title=title,
+                    title=str(result.get("title") or "Untitled source").strip(),
                     url=url,
                     domain=domain,
-                    snippet=snippet[:1000],
-                    content=raw_content[:6000],
-                    relevance_score=round(score, 4),
-                    credibility_score=estimate_credibility(domain),
+                    snippet=snippet[:1200],
+                    content=content[:15000],
+                    relevance_score=round(relevance, 4),
+                    credibility_score=round(credibility, 4),
                     metadata={
-                        "published_date": raw.get("published_date"),
-                        "normalized_url": norm,
+                        "published_date": result.get("published_date"),
+                        "score": raw_score,
+                        "rank": rank,
                     },
                 )
             )
 
+        # Rank by combined relevance + credibility
         items.sort(key=lambda s: (s.relevance_score * 0.7 + s.credibility_score * 0.3), reverse=True)
         return items
-

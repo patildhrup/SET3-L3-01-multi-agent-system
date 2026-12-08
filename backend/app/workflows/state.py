@@ -1,4 +1,4 @@
-"""Typed shared state for the LangGraph research workflow."""
+﻿"""Typed shared state for the LangGraph research workflow."""
 
 from typing import Any, Optional, TypedDict
 
@@ -11,7 +11,12 @@ class ResearchState(TypedDict, total=False):
     max_subtasks: int
     plan: dict[str, Any]
     subtasks: list[dict[str, Any]]
+    # Compacted source records (no full raw content dumps)
     sources: list[dict[str, Any]]
+    # Per-subtask MAP summaries from researcher agents (structured, citation-preserving)
+    source_summaries: list[dict[str, Any]]
+    # Reduced/aggregated evidence pack for downstream agents
+    evidence_pack: dict[str, Any]
     findings: list[dict[str, Any]]
     trends: list[str]
     advantages: list[str]
@@ -27,4 +32,3 @@ class ResearchState(TypedDict, total=False):
     completed_tasks: int
     total_tasks: int
     errors: list[str]
-

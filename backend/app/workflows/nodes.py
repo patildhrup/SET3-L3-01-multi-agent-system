@@ -1,4 +1,11 @@
-"""LangGraph node implementations coordinating the 5 agents, Supabase, ChromaDB, and SSE."""
+﻿"""LangGraph node implementations coordinating the 5 agents, Supabase, ChromaDB, and SSE.
+
+Context-engineered flow:
+- Researcher MAP: each subtask produces compact structured summary + source refs (no raw dump downstream)
+- REDUCE: merge subtask summaries into aggregated evidence pack (hierarchical reduction)
+- Selective context injection per agent
+- Citation/source traceability preserved
+"""
 
 import asyncio
 import time
@@ -29,6 +36,7 @@ from app.schemas.research import (
     VerificationItem,
     VerificationStatus,
 )
+from app.services.context_service import build_reduced_evidence_pack, source_ref_map
 from app.services.event_bus import EventBus, get_event_bus
 from app.services.search_service import normalize_url
 from app.services.supabase_service import SupabaseService
@@ -40,6 +48,146 @@ logger = get_logger(__name__)
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _compact_source_record(source: SourceItem) -> dict[str, Any]:
+    """Store compact source record in workflow state (traceable, not raw-full-content heavy)."""
+    return {
+        "id": source.id,
+        "session_id": source.session_id,
+        "task_id": source.task_id,
+        "title": source.title,
+        "url": source.url,
+        "domain": source.domain,
+        "snippet": (source.snippet or "")[:600],
+        # Keep a bounded excerpt for DB/vector traceability; do NOT pass this downstream to LLMs.
+        "content": (source.content or "")[:2000],
+        "relevance_score": source.relevance_score,
+        "credibility_score": source.credibility_score,
+        "metadata": source.metadata or {},
+    }
+
+
+def _merge_unique_str(values: list[str], limit: int = 20) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for v in values:
+        t = " ".join(str(v).split()).strip()
+        if not t:
+            continue
+        k = t.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(t)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _build_map_summary(subtask: ResearchSubTask, result) -> dict[str, Any]:
+    """Deterministic MAP summary structure per researcher subtask (citation-preserving)."""
+    refs = source_ref_map(result.sources)
+    evidence = []
+    for idx, src in enumerate(result.sources[:8], start=1):
+        ref = refs.get(src.url, {})
+        evidence.append(
+            {
+                "source_id": ref.get("source_id") or f"S{idx}",
+                "url": src.url,
+                "title": src.title,
+                "domain": src.domain,
+                "relevance_score": src.relevance_score,
+                "credibility_score": src.credibility_score,
+            }
+        )
+
+    # Key extracts should already include URLs; keep as-is but bounded.
+    key_extracts = _merge_unique_str([str(x) for x in (result.key_extracts or [])], limit=8)
+    return {
+        "subtask_title": subtask.title,
+        "subtask_description": subtask.description,
+        "summary": str(result.summary or "")[:1200],
+        "key_extracts": key_extracts,
+        "source_refs": evidence,
+        "source_urls": [e["url"] for e in evidence if e.get("url")],
+    }
+
+
+def _reduce_source_summaries(map_summaries: list[dict[str, Any]], *, max_groups: int = 8) -> dict[str, Any]:
+    """REDUCE step: combine MAP summaries, dedupe, group by category/domain hints, preserve refs."""
+    all_extracts: list[str] = []
+    all_urls: list[str] = []
+    conflicts: list[str] = []
+    categories: dict[str, list[dict[str, Any]]] = {}
+
+    for ms in map_summaries:
+        title = str(ms.get("subtask_title") or "General")
+        cat = title.lower()
+        # simple category bucketing by keywords
+        if any(k in cat for k in ["market", "industry", "adoption", "trend"]):
+            bucket = "market_trends"
+        elif any(k in cat for k in ["technical", "architecture", "performance", "latency", "security"]):
+            bucket = "technical"
+        elif any(k in cat for k in ["cost", "pricing", "business", "roi"]):
+            bucket = "business"
+        elif any(k in cat for k in ["risk", "challenge", "limitation", "cons"]):
+            bucket = "risks_limitations"
+        else:
+            bucket = "general"
+
+        categories.setdefault(bucket, []).append(ms)
+        all_extracts.extend([str(x) for x in (ms.get("key_extracts") or [])])
+        all_urls.extend([str(u) for u in (ms.get("source_urls") or [])])
+
+    grouped = []
+    for bucket, items in categories.items():
+        bucket_extracts: list[str] = []
+        bucket_urls: list[str] = []
+        bucket_subtasks: list[str] = []
+        for it in items:
+            bucket_subtasks.append(str(it.get("subtask_title") or ""))
+            bucket_extracts.extend([str(x) for x in (it.get("key_extracts") or [])])
+            bucket_urls.extend([str(u) for u in (it.get("source_urls") or [])])
+        grouped.append(
+            {
+                "category": bucket,
+                "subtasks": _merge_unique_str(bucket_subtasks, limit=10),
+                "key_points": _merge_unique_str(bucket_extracts, limit=6),
+                "source_urls": _merge_unique_str(bucket_urls, limit=10),
+            }
+        )
+
+    # Hierarchical second-level reduction if too many groups
+    grouped = sorted(grouped, key=lambda g: len(g.get("key_points") or []), reverse=True)
+    if len(grouped) > max_groups:
+        head = grouped[: max_groups - 1]
+        tail = grouped[max_groups - 1 :]
+        tail_points: list[str] = []
+        tail_urls: list[str] = []
+        tail_subtasks: list[str] = []
+        for g in tail:
+            tail_points.extend(g.get("key_points") or [])
+            tail_urls.extend(g.get("source_urls") or [])
+            tail_subtasks.extend(g.get("subtasks") or [])
+        head.append(
+            {
+                "category": "other",
+                "subtasks": _merge_unique_str(tail_subtasks, limit=10),
+                "key_points": _merge_unique_str(tail_points, limit=6),
+                "source_urls": _merge_unique_str(tail_urls, limit=10),
+            }
+        )
+        grouped = head
+
+    return {
+        "subtask_count": len(map_summaries),
+        "categories": grouped,
+        "all_key_points": _merge_unique_str(all_extracts, limit=30),
+        "all_source_urls": _merge_unique_str(all_urls, limit=40),
+        # conflicts are detected by analyst/fact-checker from evidence pack; keep placeholder for traceability
+        "conflicts": conflicts,
+    }
 
 
 class WorkflowNodes:
@@ -72,9 +220,6 @@ class WorkflowNodes:
         self.report_generator = report_generator or ReportGeneratorAgent(settings=self.settings)
 
     async def _safe_db(self, coro, context: str) -> Any:
-        if not self.supabase.is_configured:
-            coro.close()
-            return None
         try:
             return await coro
         except Exception as exc:
@@ -198,15 +343,20 @@ class WorkflowNodes:
         if state.get("follow_up_queries"):
             gaps.extend(state["follow_up_queries"])
 
-        existing_summary = "; ".join(f.get("title", "") for f in (state.get("findings") or [])[:5])
+        # Selective context injection for planner: query + compact gap summary only
+        existing_summary = "; ".join(
+            str(p.get("summary", ""))[:120] for p in (state.get("source_summaries") or [])[:3]
+        )
+        if not existing_summary:
+            existing_summary = "; ".join(f.get("title", "") for f in (state.get("findings") or [])[:5])
 
         agent_input = OrchestratorInput(
             query=state["query"],
             iteration=current_iter,
             max_subtasks=int(state.get("max_subtasks", self.settings.MAX_SUBTASKS)),
-            existing_findings_summary=existing_summary,
-            verification_gaps=gaps,
-            contradictions=contradictions,
+            existing_findings_summary=existing_summary[:800],
+            verification_gaps=_merge_unique_str(gaps, limit=8),
+            contradictions=_merge_unique_str(contradictions, limit=8),
         )
         output, tokens, duration_ms = await self.orchestrator.run(agent_input, session_id=session_id)
 
@@ -279,7 +429,7 @@ class WorkflowNodes:
         async def _run_subtask(st_dict: dict[str, Any]):
             st = ResearchSubTask(**st_dict)
             t0 = time.perf_counter()
-            res, tok, dur = await self.researcher.run(
+            res, tok, _dur = await self.researcher.run(
                 ResearcherInput(
                     session_id=session_id,
                     query=state["query"],
@@ -300,7 +450,7 @@ class WorkflowNodes:
                     ),
                     "update_task",
                 )
-            return res, tok, dur
+            return st, res, tok
 
         start = time.perf_counter()
         results = await asyncio.gather(*[_run_subtask(st) for st in subtasks], return_exceptions=True)
@@ -311,6 +461,7 @@ class WorkflowNodes:
         tokens_sum = 0
         completed_subtasks = 0
         errors = list(state.get("errors") or [])
+        map_summaries = list(state.get("source_summaries") or [])
 
         for idx, item in enumerate(results):
             if isinstance(item, Exception):
@@ -318,22 +469,44 @@ class WorkflowNodes:
                 errors.append(err_msg)
                 logger.warning(err_msg, extra={"session_id": session_id, "agent_name": "researcher"})
                 continue
-            res, tok, _ = item
+            st, res, tok = item
             completed_subtasks += 1
             tokens_sum += tok.total_tokens
+
+            # MAP summary per researcher (structured, citation-preserving)
+            map_summaries.append(_build_map_summary(st, res))
+
             for src in res.sources:
                 norm = normalize_url(src.url)
-                if norm not in seen_norm:
-                    seen_norm.add(norm)
-                    new_sources.append(src)
+                if norm in seen_norm:
+                    continue
+                seen_norm.add(norm)
+                new_sources.append(src)
 
+        # Persist bounded source records (traceability in DB) but keep state compact
         if new_sources:
             await self._safe_db(
                 self.supabase.save_sources(session_id, [s.model_dump(exclude={"id"}) for s in new_sources]),
                 "save_sources",
             )
 
-        all_sources = existing_sources + new_sources
+        # Merge compact source records for downstream selection
+        merged_state_sources: list[dict[str, Any]] = list(state.get("sources") or [])
+        merged_state_sources.extend([_compact_source_record(s) for s in new_sources])
+
+        # Hard cap state size to avoid context bloat across iterations
+        # Keep highest-ranked sources
+        merged_state_sources = sorted(
+            merged_state_sources,
+            key=lambda s: (float(s.get("relevance_score", 0.0)) * 0.7 + float(s.get("credibility_score", 0.0)) * 0.3),
+            reverse=True,
+        )[: max(20, self.settings.CONTEXT_MAX_SOURCES_FOR_ANALYSIS * 3)]
+
+        # REDUCE: aggregate MAP summaries and build compact evidence pack
+        reduced_summary = _reduce_source_summaries(map_summaries[-(len(subtasks) + 4):], max_groups=8)
+        evidence_pack = build_reduced_evidence_pack([SourceItem(**s) for s in merged_state_sources], self.settings)
+        evidence_pack["map_reduce"] = reduced_summary
+
         total_tokens = int(state.get("total_tokens", 0)) + tokens_sum
         completed_tasks = int(state.get("completed_tasks", 0)) + completed_subtasks
 
@@ -348,24 +521,28 @@ class WorkflowNodes:
             tokens_used=tokens_sum,
             output_summary={
                 "new_sources_count": len(new_sources),
-                "total_sources_count": len(all_sources),
+                "total_sources_count": len(merged_state_sources),
                 "completed_subtasks": completed_subtasks,
+                "map_summaries_count": len(map_summaries),
             },
             completed_tasks=completed_tasks,
             total_tasks=int(state.get("total_tasks", len(subtasks))),
         )
 
         return {
-            "sources": [s.model_dump() for s in all_sources],
+            "sources": merged_state_sources,
+            "source_summaries": map_summaries[-20:],  # bounded
+            "evidence_pack": evidence_pack,
             "total_tokens": total_tokens,
             "completed_tasks": completed_tasks,
             "errors": errors,
         }
 
+
     async def analyst_node(self, state: ResearchState) -> dict[str, Any]:
         session_id = state["session_id"]
         iteration = int(state.get("iteration", 1))
-        task_desc = "Synthesizing findings, trends, pros/cons, and identifying conflicts/gaps"
+        task_desc = "Synthesizing findings from compacted evidence (map-reduce summaries, no raw dump)"
 
         exec_id = await self._start_execution(
             session_id,
@@ -373,12 +550,28 @@ class WorkflowNodes:
             task_desc,
             iteration,
             55 if iteration == 1 else 80,
-            {"sources_count": len(state.get("sources") or [])},
+            {"sources_count": len(state.get("sources") or []), "map_summaries": len(state.get("source_summaries") or [])},
         )
 
+        # Selective context injection: compacted source records + reduced evidence pack context
+        # (Analyst receives summarized/selected evidence; not raw full-text corpus.)
         sources = [SourceItem(**s) for s in (state.get("sources") or [])]
-        prev_findings = [FindingItem(**f) for f in (state.get("findings") or [])]
+        prev_findings = [FindingItem(**f) for f in (state.get("findings") or [])][:8]
         objective = (state.get("plan") or {}).get("objective", state["query"])
+
+        # If we have a reduced evidence pack, trim sources to those referenced first for stronger focus.
+        evidence_pack = state.get("evidence_pack") or {}
+        selected_urls = set((evidence_pack.get("all_source_urls") or []) if isinstance(evidence_pack.get("all_source_urls"), list) else [])
+        if not selected_urls:
+            for grp in (evidence_pack.get("map_reduce", {}) or {}).get("categories", []) or []:
+                for u in grp.get("source_urls") or []:
+                    selected_urls.add(str(u))
+        if selected_urls:
+            focused = [s for s in sources if s.url in selected_urls]
+            if focused:
+                sources = focused
+        # hard cap for prompt safety
+        sources = sources[: self.settings.CONTEXT_MAX_SOURCES_FOR_ANALYSIS]
 
         output, tokens, duration_ms = await self.analyst.run(
             AnalystInput(
@@ -415,6 +608,7 @@ class WorkflowNodes:
                 "trends_count": len(output.trends),
                 "conflicts_count": len(output.conflicts),
                 "gaps_count": len(output.research_gaps),
+                "sources_used": len(sources),
             },
             completed_tasks=int(state.get("completed_tasks", 0)),
             total_tasks=int(state.get("total_tasks", 0)),
@@ -433,7 +627,7 @@ class WorkflowNodes:
     async def fact_checker_node(self, state: ResearchState) -> dict[str, Any]:
         session_id = state["session_id"]
         iteration = int(state.get("iteration", 1))
-        task_desc = "Extracting factual claims and verifying against source evidence & ChromaDB"
+        task_desc = "Verifying claims against selective evidence packets (claim-level context)"
 
         exec_id = await self._start_execution(
             session_id,
@@ -444,16 +638,28 @@ class WorkflowNodes:
             {"findings_count": len(state.get("findings") or [])},
         )
 
-        sources = [SourceItem(**s) for s in (state.get("sources") or [])]
-        findings = [FindingItem(**f) for f in (state.get("findings") or [])]
+        # Selective context injection: only top relevant sources and top findings.
+        all_sources = [SourceItem(**s) for s in (state.get("sources") or [])]
+        # Prefer sources referenced by findings/evidence pack
+        ref_urls = set()
+        for f in (state.get("findings") or [])[:12]:
+            for u in (f.get("evidence_urls") or []):
+                ref_urls.add(str(u))
+        for u in ((state.get("evidence_pack") or {}).get("map_reduce", {}) or {}).get("all_source_urls", []) or []:
+            ref_urls.add(str(u))
+        prioritized = [s for s in all_sources if s.url in ref_urls]
+        remaining = [s for s in all_sources if s.url not in ref_urls]
+        sources = (prioritized + remaining)[: self.settings.CONTEXT_MAX_SOURCES_FOR_ANALYSIS]
+        findings = [FindingItem(**f) for f in (state.get("findings") or [])][: self.settings.CONTEXT_MAX_FINDINGS_FOR_VERIFICATION]
 
         retrieved_context: list[dict[str, Any]] = []
         try:
+            # semantic retrieval is optional supporting evidence; keep small
             retrieved_context = await asyncio.to_thread(
                 self.vector_service.semantic_search,
                 state["query"],
                 session_id=session_id,
-                top_k=8,
+                top_k=5,
             )
         except Exception as exc:
             logger.warning("Vector retrieval warning in fact_checker: %s", exc)
@@ -502,6 +708,7 @@ class WorkflowNodes:
                 "verified_claims": verified_claims,
                 "verification_ratio": round(ratio, 2),
                 "needs_additional_research": output.needs_additional_research,
+                "sources_used": len(sources),
             },
             completed_tasks=int(state.get("completed_tasks", 0)),
             total_tasks=int(state.get("total_tasks", 0)),
@@ -518,7 +725,7 @@ class WorkflowNodes:
     async def report_generator_node(self, state: ResearchState) -> dict[str, Any]:
         session_id = state["session_id"]
         iteration = int(state.get("iteration", 1))
-        task_desc = "Generating 11-section structured research report and saving to Supabase"
+        task_desc = "Generating 11-section report from verified, citation-preserving context"
 
         exec_id = await self._start_execution(
             session_id,
@@ -530,9 +737,21 @@ class WorkflowNodes:
         )
 
         plan = state.get("plan") or {}
-        sources = [SourceItem(**s) for s in (state.get("sources") or [])]
-        findings = [FindingItem(**f) for f in (state.get("findings") or [])]
-        verifications = [VerificationItem(**v) for v in (state.get("verifications") or [])]
+        # Selective context injection: only sources referenced by findings/verifications + top-ranked fallback.
+        all_sources = [SourceItem(**s) for s in (state.get("sources") or [])]
+        ref_urls = set()
+        for f in (state.get("findings") or []):
+            for u in (f.get("evidence_urls") or []):
+                ref_urls.add(str(u))
+        for v in (state.get("verifications") or []):
+            for u in (v.get("source_urls") or []):
+                ref_urls.add(str(u))
+        prioritized = [s for s in all_sources if s.url in ref_urls]
+        remaining = [s for s in all_sources if s.url not in ref_urls]
+        sources = (prioritized + remaining)[:40]
+
+        findings = [FindingItem(**f) for f in (state.get("findings") or [])][:20]
+        verifications = [VerificationItem(**v) for v in (state.get("verifications") or [])][: self.settings.CONTEXT_MAX_CLAIMS_FOR_REPORT]
 
         output, tokens, duration_ms = await self.report_generator.run(
             ReportGeneratorInput(
@@ -543,33 +762,49 @@ class WorkflowNodes:
                 sources=sources,
                 findings=findings,
                 verifications=verifications,
-                trends=state.get("trends") or [],
-                advantages=state.get("advantages") or [],
-                disadvantages=state.get("disadvantages") or [],
-                conflicts=state.get("conflicts") or [],
-                research_gaps=state.get("research_gaps") or [],
+                trends=(state.get("trends") or [])[:10],
+                advantages=(state.get("advantages") or [])[:10],
+                disadvantages=(state.get("disadvantages") or [])[:10],
+                conflicts=(state.get("conflicts") or [])[:10],
+                research_gaps=(state.get("research_gaps") or [])[:10],
             )
         )
 
-        report_payload = {
-            "title": output.title,
-            "executive_summary": output.executive_summary,
-            "markdown_content": output.markdown_content,
-            "sections": output.sections.model_dump(),
-            "citations": [c.model_dump() for c in output.citations],
-            "verified_claims_count": output.verified_claims_count,
-            "total_claims_count": output.total_claims_count,
-            "duration_ms": duration_ms,
-        }
         saved_report = await self._safe_db(
-            self.supabase.save_report(session_id, report_payload),
+            self.supabase.save_report(
+                session_id,
+                {
+                    "title": output.title,
+                    "executive_summary": output.executive_summary,
+                    "sections": output.sections.model_dump(),
+                    "markdown_content": output.markdown_content,
+                    "citations": [c.model_dump() for c in output.citations],
+                    "verified_claims_count": output.verified_claims_count,
+                    "total_claims_count": output.total_claims_count,
+                    "duration_ms": duration_ms,
+                },
+            ),
             "save_report",
         )
+
+        report_dict = output.model_dump()
         if isinstance(saved_report, dict) and saved_report.get("id"):
-            report_payload["id"] = saved_report["id"]
-            report_payload["session_id"] = session_id
+            report_dict["id"] = saved_report["id"]
 
         total_tokens = int(state.get("total_tokens", 0)) + tokens.total_tokens
+        await self._safe_db(
+            self.supabase.update_session(
+                session_id,
+                {
+                    "status": "completed",
+                    "progress": 100,
+                    "current_agent": "completed",
+                    "total_tokens": total_tokens,
+                    "completed_at": _utc_now(),
+                },
+            ),
+            "finalize_session",
+        )
 
         await self._finish_execution(
             session_id=session_id,
@@ -577,31 +812,32 @@ class WorkflowNodes:
             agent_name=AgentName.REPORT_GENERATOR.value,
             task_description=task_desc,
             iteration=iteration,
-            progress=98,
+            progress=100,
             duration_ms=duration_ms,
             tokens_used=tokens.total_tokens,
             output_summary={
-                "report_title": output.title,
-                "verified_claims": output.verified_claims_count,
-                "total_claims": output.total_claims_count,
+                "title": output.title,
+                "citations_count": len(output.citations),
+                "verified_claims_count": output.verified_claims_count,
+                "report_saved": bool(isinstance(saved_report, dict) and saved_report.get("id")),
             },
             completed_tasks=int(state.get("completed_tasks", 0)),
             total_tasks=int(state.get("total_tasks", 0)),
         )
 
         await self.event_bus.emit(
-            event_type="report_ready",
+            event_type="session_completed",
             session_id=session_id,
-            agent_name=AgentName.REPORT_GENERATOR.value,
+            agent_name=None,
             status="completed",
-            task_description="Research report generated and saved",
-            progress=99,
+            task_description="Research workflow completed successfully.",
+            progress=100,
             iteration=iteration,
-            output_summary={"report_id": report_payload.get("id"), "title": output.title},
+            total_tasks=int(state.get("total_tasks", 0)),
+            completed_tasks=int(state.get("completed_tasks", 0)),
         )
 
         return {
-            "report": report_payload,
+            "report": report_dict,
             "total_tokens": total_tokens,
         }
-

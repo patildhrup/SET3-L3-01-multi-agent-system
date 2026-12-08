@@ -247,20 +247,26 @@ async def stream_session_events(
     """Server-Sent Events stream for real-time agent monitoring with reconnection replay."""
 
     async def event_generator():
-        yield f"retry: 3000\n\n"
+        yield "retry: 3000\n\n"
         sub = bus.subscribe(session_id, replay=True)
         try:
             while True:
                 if await request.is_disconnected():
                     break
                 try:
-                    event = await asyncio.wait_for(sub.__anext__(), timeout=15.0)
-                    payload = json.dumps(event.model_dump(), ensure_ascii=False)
-                    yield f"event: {event.event_type}\ndata: {payload}\n\n"
-                    if event.event_type in ("session_completed", "session_failed"):
-                        break
+                    event = await asyncio.wait_for(anext(sub), timeout=15.0)
                 except asyncio.TimeoutError:
                     yield ": heartbeat\n\n"
+                    continue
+                except StopAsyncIteration:
+                    break
+                except asyncio.CancelledError:
+                    break
+
+                payload = json.dumps(event.model_dump(), ensure_ascii=False)
+                yield f"event: {event.event_type}\ndata: {payload}\n\n"
+                if event.event_type in ("session_completed", "session_failed"):
+                    break
         finally:
             await sub.aclose()
 

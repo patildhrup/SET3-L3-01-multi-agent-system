@@ -1,6 +1,13 @@
-"""Agent 5: Report Generator Agent - creates the 11-section structured & Markdown report."""
+﻿"""Agent 5: Report Generator Agent - creates the 11-section structured report.
+
+Context engineering:
+- Receives only compact analysis + verified claims + citation index.
+- Never receives raw source-content dumps.
+- Preserves citation references and blocks invented citation URLs.
+"""
 
 import json
+import re
 
 from app.agents.base import BaseAgent
 from app.schemas.agent import TokenUsage
@@ -11,6 +18,7 @@ from app.schemas.report import (
     ReportSections,
 )
 from app.schemas.research import VerificationStatus
+from app.services.context_service import build_report_context
 from app.services.report_service import ReportService
 
 
@@ -22,6 +30,7 @@ class ReportGeneratorAgent(BaseAgent):
         self,
         agent_input: ReportGeneratorInput,
     ) -> tuple[ReportGeneratorOutput, TokenUsage, int]:
+        # Build citation index from actual sources only (traceability preserved).
         citations = [
             CitationItem(
                 index=idx + 1,
@@ -30,38 +39,34 @@ class ReportGeneratorAgent(BaseAgent):
                 domain=s.domain,
                 relevance_score=s.relevance_score,
             )
-            for idx, s in enumerate(agent_input.sources[:25])
+            for idx, s in enumerate(agent_input.sources[:40])
         ]
+        valid_urls = {c.url for c in citations}
+
+        report_context = build_report_context(
+            query=agent_input.query,
+            objective=agent_input.objective,
+            methodology=agent_input.methodology,
+            findings=agent_input.findings,
+            verifications=agent_input.verifications,
+            sources=agent_input.sources,
+            settings=self.settings,
+            trends=agent_input.trends,
+            advantages=agent_input.advantages,
+            disadvantages=agent_input.disadvantages,
+            conflicts=agent_input.conflicts,
+            research_gaps=agent_input.research_gaps,
+        )
 
         user_prompt = json.dumps(
             {
-                "query": agent_input.query,
-                "objective": agent_input.objective,
-                "methodology": agent_input.methodology,
-                "findings": [
-                    {
-                        "title": f.title,
-                        "summary": f.summary,
-                        "evidence_urls": f.evidence_urls,
-                    }
-                    for f in agent_input.findings[:15]
-                ],
-                "verifications": [
-                    {
-                        "claim": v.claim,
-                        "status": v.status.value,
-                        "evidence_summary": v.evidence_summary,
-                        "source_urls": v.source_urls,
-                        "contradiction_notes": v.contradiction_notes,
-                    }
-                    for v in agent_input.verifications[:20]
-                ],
-                "trends": agent_input.trends,
-                "advantages": agent_input.advantages,
-                "disadvantages": agent_input.disadvantages,
-                "conflicts": agent_input.conflicts,
-                "research_gaps": agent_input.research_gaps,
-                "citations": [c.model_dump() for c in citations],
+                **report_context,
+                "instructions": (
+                    "Write the report using only the provided context. "
+                    "Use inline numeric citations like [1] that refer to citation_index.ref_index. "
+                    "Do not invent sources, URLs, or citation numbers. "
+                    "If evidence is insufficient, state the limitation clearly."
+                ),
             },
             ensure_ascii=False,
         )
@@ -83,7 +88,30 @@ class ReportGeneratorAgent(BaseAgent):
             references_and_citations=str(raw_sections.get("references_and_citations") or ""),
         )
 
+        # Guardrail: ensure references section contains only known citations.
+        refs_lines = []
+        for c in citations[:25]:
+            refs_lines.append(f"[{c.index}] {c.title} - {c.url}")
+        if refs_lines:
+            sections.references_and_citations = "\n".join(refs_lines)
+
+        # Guardrail: remove invented citation markers that point outside known range.
+        max_ref = len(citations)
+
+        def _sanitize_citations(text: str) -> str:
+            def repl(match: re.Match[str]) -> str:
+                n = int(match.group(1))
+                return match.group(0) if 1 <= n <= max_ref else ""
+
+            return re.sub(r"\[(\d{1,3})\]", repl, text or "")
+
+        for field_name in sections.model_fields:
+            setattr(sections, field_name, _sanitize_citations(getattr(sections, field_name)))
+
         title = str(raw.get("title") or f"Research Report: {agent_input.query}")
+        # Also sanitize title (rare)
+        title = _sanitize_citations(title).strip() or f"Research Report: {agent_input.query}"
+
         markdown_content = ReportService.build_markdown(title, sections, citations)
 
         verified_count = sum(
@@ -100,4 +128,3 @@ class ReportGeneratorAgent(BaseAgent):
             total_claims_count=len(agent_input.verifications),
         )
         return output, tokens, duration_ms
-

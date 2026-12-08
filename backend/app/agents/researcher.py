@@ -1,4 +1,11 @@
-"""Agent 2: Research Agent - executes Tavily searches, deduplicates, ranks, and ingests into ChromaDB."""
+﻿"""Agent 2: Research Agent - executes Tavily searches, deduplicates, ranks, and ingests into ChromaDB.
+
+Context engineering:
+- Searches multiple queries per subtask in parallel.
+- Keeps top-ranked sources only.
+- Sends compact source packets to LLM (no raw full-text dump).
+- Produces per-subtask structured summary + key extracts with source URLs.
+"""
 
 import asyncio
 import json
@@ -9,6 +16,7 @@ from app.agents.base import BaseAgent
 from app.core.config import Settings
 from app.schemas.agent import ResearcherInput, ResearcherOutput, TokenUsage
 from app.schemas.research import SourceItem
+from app.services.context_service import build_researcher_source_packet
 from app.services.llm_service import LLMService
 from app.services.search_service import SearchService, normalize_url
 from app.services.vector_service import VectorService
@@ -73,8 +81,10 @@ class ResearchAgent(BaseAgent):
             key=lambda s: (s.relevance_score * 0.7 + s.credibility_score * 0.3),
             reverse=True,
         )
+        # Token/cost guard: keep only top sources for this subtask
+        merged_sources = merged_sources[: max(3, self.settings.CONTEXT_MAX_SOURCES_PER_TASK)]
 
-        # Ingest into ChromaDB (non-blocking thread if needed, fast local call)
+        # Ingest into ChromaDB (best-effort; do not fail the run)
         if merged_sources:
             try:
                 await asyncio.to_thread(
@@ -89,17 +99,8 @@ class ResearchAgent(BaseAgent):
                     extra={"session_id": agent_input.session_id, "agent_name": self.agent_name},
                 )
 
-        # Synthesize extracts via LLM grounded in retrieved sources
-        sources_context = [
-            {
-                "title": s.title,
-                "url": s.url,
-                "relevance_score": s.relevance_score,
-                "snippet": s.snippet,
-                "content_preview": s.content[:1500],
-            }
-            for s in merged_sources[:6]
-        ]
+        # MAP-style per-subtask summarization: compact packet, no raw full-text dump
+        sources_context = build_researcher_source_packet(merged_sources, self.settings)
 
         tokens = TokenUsage()
         key_extracts: list[str] = []
@@ -111,7 +112,12 @@ class ResearchAgent(BaseAgent):
                     "research_query": agent_input.query,
                     "subtask_title": agent_input.subtask.title,
                     "subtask_description": agent_input.subtask.description,
-                    "sources": sources_context,
+                    "sources_compact": sources_context,
+                    "instructions": (
+                        "Summarize only the provided compact sources. "
+                        "Each key extract must include at least one source URL from the packet. "
+                        "Do not invent URLs or facts."
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -124,8 +130,7 @@ class ResearchAgent(BaseAgent):
             subtask_title=agent_input.subtask.title,
             search_queries=queries,
             sources=merged_sources,
-            key_extracts=key_extracts,
+            key_extracts=key_extracts[:8],
             summary=summary,
         )
         return output, tokens, duration_ms
-
