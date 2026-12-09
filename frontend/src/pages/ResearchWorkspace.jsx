@@ -62,21 +62,43 @@ export default function ResearchWorkspace() {
 
   const fetchAll = useCallback(async (options = {}) => {
     const { silent = false } = options;
+    if (!sessionId || sessionId === 'undefined' || sessionId === 'null') {
+      setError('Invalid research session ID.');
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     if (!silent) setRefreshing(true);
     try {
-      const [sess, ag, src, fnd, ver] = await Promise.all([
+      const [sessRes, agRes, srcRes, fndRes, verRes] = await Promise.allSettled([
         researchApi.getSession(sessionId),
         researchApi.getAgents(sessionId),
         researchApi.getSources(sessionId),
         researchApi.getFindings(sessionId),
         researchApi.getVerification(sessionId),
       ]);
+
+      if (sessRes.status !== 'fulfilled') {
+        throw sessRes.reason;
+      }
+
+      const sess = sessRes.value;
+      const ag = agRes.status === 'fulfilled' ? agRes.value : [];
+      const src = srcRes.status === 'fulfilled' ? srcRes.value : [];
+      const fnd = fndRes.status === 'fulfilled' ? fndRes.value : [];
+      const ver = verRes.status === 'fulfilled' ? verRes.value : [];
+
+      const partialErrors = [agRes, srcRes, fndRes, verRes]
+        .filter((r) => r.status === 'rejected')
+        .map((r) => r.reason?.response?.data?.detail || r.reason?.message)
+        .filter(Boolean);
+
       setSession(sess);
       setAgents(Array.isArray(ag) ? ag : []);
       setSources(Array.isArray(src) ? src : []);
       setFindings(Array.isArray(fnd) ? fnd : []);
       setVerifications(Array.isArray(ver) ? ver : []);
-      setError('');
+      setError(partialErrors.length ? `Some session data could not be loaded: ${partialErrors[0]}` : '');
 
       if (sess?.has_report) {
         try {
@@ -101,7 +123,7 @@ export default function ResearchWorkspace() {
 
   // SSE live updates
   useEffect(() => {
-    if (!sessionId) return undefined;
+    if (!sessionId || sessionId === 'undefined' || sessionId === 'null') return undefined;
     const streamUrl = researchApi.getStreamUrl(sessionId);
     const es = new EventSource(streamUrl);
     eventSourceRef.current = es;

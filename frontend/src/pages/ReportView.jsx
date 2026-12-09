@@ -40,8 +40,9 @@ const VERIFICATION_COLORS = {
   Contradicted: '#f87171',
 };
 
-export default function ResearchWorkspace() {
-  const { sessionId } = useParams();
+export default function ReportView() {
+  const { reportId } = useParams();
+  const [sessionId, setSessionId] = useState(null);
   const toast = useToast();
   const { isSaved, toggleReport } = useSavedReports();
 
@@ -61,47 +62,57 @@ export default function ResearchWorkspace() {
   const eventSourceRef = useRef(null);
 
   const fetchAll = useCallback(async (options = {}) => {
-    const { silent = false } = options;
+    const { silent = false, sid: sidOverride } = options;
+    const sid = sidOverride || sessionId;
+    if (!reportId) {
+      setError('Invalid report ID.');
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     if (!silent) setRefreshing(true);
     try {
-      const [sess, ag, src, fnd, ver] = await Promise.all([
-        researchApi.getSession(sessionId),
-        researchApi.getAgents(sessionId),
-        researchApi.getSources(sessionId),
-        researchApi.getFindings(sessionId),
-        researchApi.getVerification(sessionId),
-      ]);
-      setSession(sess);
-      setAgents(Array.isArray(ag) ? ag : []);
-      setSources(Array.isArray(src) ? src : []);
-      setFindings(Array.isArray(fnd) ? fnd : []);
-      setVerifications(Array.isArray(ver) ? ver : []);
-      setError('');
-
-      if (sess?.has_report) {
-        try {
-          const rep = await researchApi.getSessionReport(sessionId);
-          setReport(rep);
-        } catch {
-          // report may not be ready yet
-        }
+      const rep = await reportsApi.getReport(reportId);
+      setReport(rep);
+      const sidFromReport = rep?.session_id || sid;
+      if (!sidFromReport) {
+        setError('This report is missing a session reference.');
+        return;
       }
+      if (sidFromReport !== sessionId) setSessionId(sidFromReport);
+
+      const [sessRes, agRes, srcRes, fndRes, verRes] = await Promise.allSettled([
+        researchApi.getSession(sidFromReport),
+        researchApi.getAgents(sidFromReport),
+        researchApi.getSources(sidFromReport),
+        researchApi.getFindings(sidFromReport),
+        researchApi.getVerification(sidFromReport),
+      ]);
+
+      if (sessRes.status === 'fulfilled') setSession(sessRes.value);
+      setAgents(agRes.status === 'fulfilled' && Array.isArray(agRes.value) ? agRes.value : []);
+      setSources(srcRes.status === 'fulfilled' && Array.isArray(srcRes.value) ? srcRes.value : []);
+      setFindings(fndRes.status === 'fulfilled' && Array.isArray(fndRes.value) ? fndRes.value : []);
+      setVerifications(verRes.status === 'fulfilled' && Array.isArray(verRes.value) ? verRes.value : []);
+      setError('');
     } catch (err) {
-      setError(err?.response?.data?.detail || err.message || 'Failed to load research session.');
+      setError(err?.response?.data?.detail || err.message || 'Failed to load report.');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [sessionId]);
+  }, [reportId, sessionId]);
 
   useEffect(() => {
     setLoading(true);
+    setSessionId(null);
     fetchAll({ silent: true });
-  }, [fetchAll]);
+  }, [reportId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // SSE live updates
+  // SSE live updates (only when we know the session and it's still active)
   useEffect(() => {
     if (!sessionId) return undefined;
+    if (session?.status && !['pending', 'running'].includes(session.status)) return undefined;
     const streamUrl = researchApi.getStreamUrl(sessionId);
     const es = new EventSource(streamUrl);
     eventSourceRef.current = es;
@@ -213,7 +224,7 @@ export default function ResearchWorkspace() {
         <Link to="/dashboard" className="inline-flex items-center gap-2 text-sm text-[#8a96aa] hover:text-[#eef2f8]">
           <ArrowLeft className="h-4 w-4" /> Back to dashboard
         </Link>
-        <ErrorState title="Could not load this research session" message={error} onRetry={() => fetchAll({ silent: true })} />
+        <ErrorState title="Could not load this report" message={error} onRetry={() => fetchAll({ silent: true })} />
       </div>
     );
   }
@@ -230,7 +241,7 @@ export default function ResearchWorkspace() {
             Dashboard
           </Link>
           <span className="text-[#3a4762]">/</span>
-          <span className="text-[#9aa7bc] truncate">Research session</span>
+          <span className="text-[#9aa7bc] truncate">Report</span>
         </div>
 
         <div className="rounded-2xl border border-[#1f2a3d] bg-[#121826] p-5 sm:p-6">

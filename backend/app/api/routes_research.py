@@ -1,4 +1,4 @@
-"""Research workflow, session, and SSE streaming API routes."""
+﻿"""Research workflow, session, and SSE streaming API routes."""
 
 import asyncio
 import json
@@ -28,6 +28,13 @@ router = APIRouter(prefix="/research", tags=["Research"])
 
 # Keep strong references to background tasks so they are not garbage-collected mid-run
 _active_tasks: dict[str, asyncio.Task] = {}
+
+
+def _validate_session_id(session_id: str) -> str:
+    try:
+        return str(uuid.UUID(session_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid session id '{session_id}'.") from exc
 
 
 def get_supabase(settings: Settings = Depends(get_settings)) -> SupabaseService:
@@ -105,18 +112,32 @@ async def get_research_detail(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> SessionDetailResponse:
     """Retrieve full research session details, plan, tasks, and counts."""
+    session_id = _validate_session_id(session_id)
     try:
         session = await supabase.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail=f"Research session '{session_id}' not found.")
 
-        tasks, sources, findings, verifications, report = await asyncio.gather(
+        tasks_res, sources_res, findings_res, verifications_res, report_res = await asyncio.gather(
             supabase.get_tasks(session_id),
             supabase.get_sources(session_id),
             supabase.get_findings(session_id),
             supabase.get_verifications(session_id),
             supabase.get_report_by_session(session_id),
+            return_exceptions=True,
         )
+
+        def _ok(value: Any, fallback: Any) -> Any:
+            if isinstance(value, Exception):
+                logger.warning("Session detail subresource failed for %s: %s", session_id, value)
+                return fallback
+            return value
+
+        tasks = _ok(tasks_res, [])
+        sources = _ok(sources_res, [])
+        findings = _ok(findings_res, [])
+        verifications = _ok(verifications_res, [])
+        report = _ok(report_res, None)
     except SupabaseServiceError as exc:
         raise HTTPException(status_code=503, detail=exc.message) from exc
 
@@ -149,6 +170,7 @@ async def get_research_status(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> SessionStatusResponse:
     """Retrieve current execution status for a research session."""
+    session_id = _validate_session_id(session_id)
     try:
         session = await supabase.get_session(session_id)
     except SupabaseServiceError as exc:
@@ -180,6 +202,7 @@ async def get_session_agents(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> list[dict[str, Any]]:
     """Retrieve agent execution history for a session."""
+    session_id = _validate_session_id(session_id)
     try:
         return await supabase.get_agent_executions(session_id)
     except SupabaseServiceError as exc:
@@ -192,6 +215,7 @@ async def get_session_sources(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> list[dict[str, Any]]:
     """Retrieve gathered research sources for a session."""
+    session_id = _validate_session_id(session_id)
     try:
         return await supabase.get_sources(session_id)
     except SupabaseServiceError as exc:
@@ -204,6 +228,7 @@ async def get_session_findings(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> list[dict[str, Any]]:
     """Retrieve analytical findings for a session."""
+    session_id = _validate_session_id(session_id)
     try:
         return await supabase.get_findings(session_id)
     except SupabaseServiceError as exc:
@@ -216,6 +241,7 @@ async def get_session_verification(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> list[dict[str, Any]]:
     """Retrieve claim verification results for a session."""
+    session_id = _validate_session_id(session_id)
     try:
         return await supabase.get_verifications(session_id)
     except SupabaseServiceError as exc:
@@ -228,6 +254,7 @@ async def get_session_report(
     supabase: SupabaseService = Depends(get_supabase),
 ) -> dict[str, Any]:
     """Retrieve the final research report for a session."""
+    session_id = _validate_session_id(session_id)
     try:
         report = await supabase.get_report_by_session(session_id)
     except SupabaseServiceError as exc:
@@ -245,6 +272,7 @@ async def stream_session_events(
     bus: EventBus = Depends(get_bus),
 ) -> StreamingResponse:
     """Server-Sent Events stream for real-time agent monitoring with reconnection replay."""
+    session_id = _validate_session_id(session_id)
 
     async def event_generator():
         yield "retry: 3000\n\n"
@@ -288,6 +316,7 @@ async def delete_research_session(
     vector_service: VectorService = Depends(get_vector_service),
 ) -> dict[str, Any]:
     """Delete a research session from Supabase and its vectors from ChromaDB."""
+    session_id = _validate_session_id(session_id)
     task = _active_tasks.pop(session_id, None)
     if task and not task.done():
         task.cancel()
@@ -303,4 +332,3 @@ async def delete_research_session(
         logger.warning("ChromaDB cleanup warning for %s: %s", session_id, exc)
 
     return {"deleted": True, "session_id": session_id}
-
